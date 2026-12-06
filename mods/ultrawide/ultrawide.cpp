@@ -290,6 +290,11 @@ std::vector<Patch> game_patches(const MappedImage& image, Byte* code) {
     for (const auto call : game_layout.camera_calls) {
         patches.push_back({call + 1, current_bytes(image, call + 1, 4), relative(camera_code, call + 5)});
     }
+    for (const auto operand : game_layout.photo_capture_aspect) {
+        if (operand) {
+            patches.push_back({operand, current_bytes(image, operand, 4), relative(aspect_value, operand + 4)});
+        }
+    }
     return patches;
 }
 
@@ -541,6 +546,31 @@ bool fullscreen_menu() {
     return false;
 }
 
+bool photo_mode_active() {
+    if (!game_layout.script_threads) return false;
+    constexpr std::uint32_t photo_script = 0xe1b6886f; // joaat("photomode")
+    constexpr std::size_t script_hash = 0x2b8;
+    constexpr std::size_t thread_state = 0x344;
+    constexpr std::size_t thread_id = 0x348;
+    __try {
+        const auto count = *reinterpret_cast<const volatile std::uint16_t*>(title_image + game_layout.script_thread_count);
+        const auto list = *reinterpret_cast<const Byte* const* volatile*>(title_image + game_layout.script_threads);
+        if (!list || count > 4096) return false;
+        for (std::uint16_t i = 0; i < count; ++i) {
+            const auto thread = list[i];
+            // A thread can enter or leave the list while the window worker is reading it.
+            if (thread && *reinterpret_cast<const volatile std::uint32_t*>(thread + script_hash) == photo_script &&
+                *reinterpret_cast<const volatile std::uint32_t*>(thread + thread_id) != 0) {
+                const auto state = *reinterpret_cast<const volatile Byte*>(thread + thread_state);
+                if (state < 4 || state > 7) return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 HWND make_bar(HWND owner) {
     const auto bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         bar_class, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, self, nullptr);
@@ -579,6 +609,7 @@ DWORD WINAPI window_worker(void*) {
     HWND left = nullptr;
     HWND right = nullptr;
     bool was_visible = false;
+    bool was_photo_mode = false;
     RECT previous{};
     for (;;) {
         MSG msg;
@@ -612,9 +643,12 @@ DWORD WINAPI window_worker(void*) {
         }
 
         bool visible = false;
+        bool photo_mode = false;
         if (left && right && active == game && IsWindowVisible(game) && !IsIconic(game) && GetClientRect(game, &area)) {
             const int center = MulDiv(area.right, static_cast<int>(output.ui_width()), static_cast<int>(output.width));
-            if (area.right > center && fullscreen_menu()) {
+            const bool fullscreen = area.right > center && fullscreen_menu();
+            photo_mode = fullscreen && photo_mode_active();
+            if (fullscreen && !photo_mode) {
                 POINT origin{};
                 ClientToScreen(game, &origin);
                 OffsetRect(&area, origin.x, origin.y);
@@ -637,6 +671,8 @@ DWORD WINAPI window_worker(void*) {
                 visible = true;
             }
         }
+        if (photo_mode && !was_photo_mode) std::fputs("cnf-ultrawide: photo mode script active, side bars hidden\n", stderr);
+        was_photo_mode = photo_mode;
         if (!visible && was_visible) {
             ShowWindow(left, SW_HIDE);
             ShowWindow(right, SW_HIDE);
@@ -708,6 +744,9 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
     }
     title_image = image.base;
     std::fprintf(stderr, "cnf-ultrawide: native %s applied to the mapped game\n", resolution);
+    if (game_layout.photo_capture_aspect.front()) {
+        std::fputs("cnf-ultrawide: photo capture uses the ultrawide output aspect\n", stderr);
+    }
     if (const auto worker = CreateThread(nullptr, 0, window_worker, nullptr, 0, nullptr)) CloseHandle(worker);
     return module;
 }

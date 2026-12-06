@@ -84,7 +84,52 @@ std::uint32_t find_unique(const MappedImage& image, ImageSection section, const 
 struct GameLayout {
     std::uint32_t settings_copy, sdr_mode, aspect_operand, map_center, map_set_active;
     std::array<std::uint32_t, 5> camera_calls;
+    std::uint32_t script_threads = 0;
+    std::uint32_t script_thread_count = 0;
+    std::array<std::uint32_t, 2> photo_capture_aspect{};
 };
+
+void resolve_script_threads(const MappedImage& image, GameLayout& result) {
+    const auto text = image.section(".text");
+    const auto data = image.section(".data");
+    // Locate the list through SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID and
+    // confirm the script hash field against the implementation of GET_HASH_OF_THREAD.
+    const auto iterator = find_unique(image, text,
+        "8B 0D ?? ?? ?? ?? 0F B7 15 ?? ?? ?? ?? 31 C0 39 D1 7D ?? 48 8B 15 ?? ?? ?? ?? 89 C9 "
+        "48 8B 0C CA 83 B9 48 03 00 00 00 75 ?? 8B 0D ?? ?? ?? ?? 0F B7 15 ?? ?? ?? ?? FF C1 "
+        "89 0D ?? ?? ?? ?? EB ?? 8A 91 44 03 00 00 80 FA 04",
+        "game script thread list");
+    const auto hash_field = find_unique(image, text,
+        "8A 80 44 03 00 00 3C 06 74 0F 8B 4C 24 2C E8 ?? ?? ?? ?? 8B B0 B8 02 00 00 89 F0 48 83 C4 30 5E C3",
+        "game script thread hash");
+    if (!iterator || !hash_field) return;
+    const auto count = image.relative_target(iterator + 9);
+    const auto threads = image.relative_target(iterator + 22);
+    if (data.contains(count, sizeof(std::uint16_t)) && data.contains(threads, sizeof(std::uintptr_t)) &&
+        count == threads + sizeof(std::uintptr_t)) {
+        result.script_threads = threads;
+        result.script_thread_count = count;
+    } else {
+        std::fputs("cnf-ultrawide: game script thread array was not recognized\n", stderr);
+    }
+}
+
+void resolve_photo_capture(const MappedImage& image, std::uint32_t original_aspect, GameLayout& result) {
+    // The photo capture pass compares the live display dimensions with a fixed 16:9 frame.
+    const auto crop = find_unique(image, image.section(".text"),
+        "C5 F2 2A 05 ?? ?? ?? ?? C4 E2 79 18 15 ?? ?? ?? ?? C5 FB 10 1D ?? ?? ?? ?? "
+        "C5 C0 57 FF C5 F2 2A 0D ?? ?? ?? ?? C5 FA 5E C1 C5 FA 10 0D ?? ?? ?? ?? C5 F2 5C C8 "
+        "C5 F0 57 D2 C5 EA 5F C9 C5 F2 5A C9 C5 F9 2E D9 73 5A C5 F8 2E 05 ?? ?? ?? ?? 76 19",
+        "game photo capture framing");
+    if (!crop) return;
+    const auto first = crop + 0x2d;
+    const auto second = crop + 0x4b;
+    if (image.relative_target(first) == original_aspect && image.relative_target(second) == original_aspect) {
+        result.photo_capture_aspect = {first, second};
+    } else {
+        std::fputs("cnf-ultrawide: game photo capture did not reference the expected aspect constant\n", stderr);
+    }
+}
 
 bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
     const auto text = image.section(".text");
@@ -119,7 +164,9 @@ bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
         std::any_of(result.camera_calls.begin(), result.camera_calls.end(), [](auto call) { return !call; })) return false;
     result.sdr_mode = modes + 32;
     result.aspect_operand = aspect + 4;
+    resolve_script_threads(image, result);
     const auto original_constant = image.relative_target(result.aspect_operand);
+    resolve_photo_capture(image, original_constant, result);
     const auto original_aspect = image.relative_target(result.camera_calls.front() + 1);
     return data.contains(original_constant, sizeof(float)) && image.read<float>(original_constant) == 16.0f / 9.0f &&
         text.contains(original_aspect, 9) && image.read<Byte>(original_aspect + 8) == 0xc3 &&

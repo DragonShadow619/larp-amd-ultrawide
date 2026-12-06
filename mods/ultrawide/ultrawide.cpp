@@ -30,6 +30,7 @@ struct DisplayMode {
     std::uint32_t height;
 
     std::uint32_t ui_width() const { return height * 16 / 9; }
+    bool super_ultrawide() const { return width == ui_width() * 2; }
 };
 
 DisplayMode output{3440, 1440};
@@ -295,6 +296,10 @@ std::vector<Patch> game_patches(const MappedImage& image, Byte* code) {
             patches.push_back({operand, current_bytes(image, operand, 4), relative(aspect_value, operand + 4)});
         }
     }
+    if (game_layout.ui_safe_area_branch) {
+        // Fit the UI once, in the host compositor. Keep the title's full UI rectangle.
+        patches.push_back({game_layout.ui_safe_area_branch, {0x76, 0x2c}, {0xeb, 0x2c}});
+    }
     return patches;
 }
 
@@ -317,18 +322,50 @@ void set_composite_viewport(ID3D12GraphicsCommandList* list, UINT target_width, 
     list->RSSetViewports(1, &viewport);
 }
 
+void set_super_ultrawide_viewport(ID3D12GraphicsCommandList* list, D3D12_VIEWPORT* viewport,
+                                 ID3D12Resource* const* plane, UINT blend) {
+    viewport->MinDepth = 0.0f;
+    viewport->MaxDepth = 1.0f;
+    const float ui_width = viewport->Height * 16.0f / 9.0f;
+    if (blend && viewport->Width > ui_width) {
+        // The title presents the 16:9 UI as the blended plane. Its allocation can differ from its layout.
+        const float target_width = viewport->Width;
+        viewport->TopLeftX += (target_width - ui_width) * 0.5f;
+        viewport->Width = ui_width;
+        static std::atomic_flag logged{};
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            const auto source = (*plane)->GetDesc();
+            std::fprintf(stderr, "cnf-ultrawide: 32:9 overlay %llux%u fitted to %.0fx%.0f at x=%.0f in %.0fx%.0f\n",
+                static_cast<unsigned long long>(source.Width), source.Height,
+                viewport->Width, viewport->Height, viewport->TopLeftX, target_width, viewport->Height);
+        }
+    }
+    list->RSSetViewports(1, viewport);
+}
+
 Patch composite_viewport_patch(const MappedImage& image) {
-    // At the viewport call, rdi is the command list, r14d/esi are the target
-    // dimensions and [rbp+0x348] points to the source ID3D12Resource pointer.
     auto before = current_bytes(image, host_layout.composite, 40);
-    std::vector<Byte> after{
-        0x48, 0x89, 0xf9,                                      // mov rcx, rdi
-        0x44, 0x89, 0xf2,                                      // mov edx, r14d
-        0x41, 0x89, 0xf0,                                      // mov r8d, esi
-        0x4c, 0x8b, 0x8d, 0x48, 0x03, 0x00, 0x00,             // mov r9, [rbp+0x348]
-        0x48, 0xb8,                                            // mov rax, set_composite_viewport
-    };
-    append(after, reinterpret_cast<std::uintptr_t>(set_composite_viewport));
+    std::vector<Byte> after;
+    if (output.super_ultrawide() && host_layout.composite_arguments_verified) {
+        // Use CNF's initialized target viewport and the same blend flag as its pipeline.
+        after = {
+            0x48, 0x89, 0xf9,                                      // mov rcx, rdi
+            0x48, 0x8d, 0x95, 0x98, 0x02, 0x00, 0x00,             // lea rdx, [rbp+0x298]
+            0x4c, 0x8b, 0x85, 0x48, 0x03, 0x00, 0x00,             // mov r8, [rbp+0x348]
+            0x44, 0x0f, 0xb6, 0x8d, 0xcf, 0x02, 0x00, 0x00,       // movzx r9d, byte ptr [rbp+0x2cf]
+            0x48, 0xb8,                                            // mov rax, set_super_ultrawide_viewport
+        };
+        append(after, reinterpret_cast<std::uintptr_t>(set_super_ultrawide_viewport));
+    } else {
+        after = {
+            0x48, 0x89, 0xf9,                                      // mov rcx, rdi
+            0x44, 0x89, 0xf2,                                      // mov edx, r14d
+            0x41, 0x89, 0xf0,                                      // mov r8d, esi
+            0x4c, 0x8b, 0x8d, 0x48, 0x03, 0x00, 0x00,             // mov r9, [rbp+0x348]
+            0x48, 0xb8,                                            // mov rax, set_composite_viewport
+        };
+        append(after, reinterpret_cast<std::uintptr_t>(set_composite_viewport));
+    }
     after.insert(after.end(), {0xff, 0xd0});                    // call rax
     after.resize(before.size(), 0x90);
     return {host_layout.composite, std::move(before), std::move(after)};
@@ -714,8 +751,9 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
     if (!is_game_image(image)) return module;
     const MappedImage runner(host);
     std::vector<Patch> runner_patches;
-    if (!select_output_mode() || !resolve_host_layout(runner, host_layout) ||
-        !resolve_game_layout(image, game_layout) || !host_patches(runner, runner_patches) ||
+    if (!select_output_mode() || !resolve_host_layout(runner, host_layout, output.super_ultrawide()) ||
+        !resolve_game_layout(image, game_layout, host_layout.composite_arguments_verified) ||
+        !host_patches(runner, runner_patches) ||
         !validate_patches(runner, runner_patches)) {
         std::fputs("cnf-ultrawide: layout not recognized; starting with original display and input settings\n", stderr);
         return module;
@@ -744,6 +782,9 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
     }
     title_image = image.base;
     std::fprintf(stderr, "cnf-ultrawide: native %s applied to the mapped game\n", resolution);
+    if (game_layout.ui_safe_area_branch) {
+        std::fputs("cnf-ultrawide: the 32:9 UI uses the compositor for horizontal fitting\n", stderr);
+    }
     if (game_layout.photo_capture_aspect.front()) {
         std::fputs("cnf-ultrawide: photo capture uses the ultrawide output aspect\n", stderr);
     }

@@ -87,6 +87,7 @@ struct GameLayout {
     std::uint32_t script_threads = 0;
     std::uint32_t script_thread_count = 0;
     std::array<std::uint32_t, 2> photo_capture_aspect{};
+    std::uint32_t ui_safe_area_branch = 0;
 };
 
 void resolve_script_threads(const MappedImage& image, GameLayout& result) {
@@ -131,7 +132,7 @@ void resolve_photo_capture(const MappedImage& image, std::uint32_t original_aspe
     }
 }
 
-bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
+bool resolve_game_layout(const MappedImage& image, GameLayout& result, bool fit_ui_in_compositor) {
     const auto text = image.section(".text");
     const auto data = image.section(".rdata");
     result.settings_copy = find_unique(image, text,
@@ -167,6 +168,20 @@ bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
     resolve_script_threads(image, result);
     const auto original_constant = image.relative_target(result.aspect_operand);
     resolve_photo_capture(image, original_constant, result);
+    if (fit_ui_in_compositor) {
+        // The game can narrow the UI's normalized rectangle before CNF presents it.
+        const auto clamp = find_unique(image, text,
+            "C5 F2 2A 05 ?? ?? ?? ?? C5 F2 2A 0D ?? ?? ?? ?? C5 FA 5E C1 C5 F8 2E 05 ?? ?? ?? ?? "
+            "76 2C C5 FA 10 0D ?? ?? ?? ?? C5 F2 5E C0 C5 FA 10 0D ?? ?? ?? ?? C5 F2 5C D0 "
+            "C5 FA 58 C1 C5 FA 11 15 ?? ?? ?? ?? C5 FA 11 05 ?? ?? ?? ?? 48 83 C4 28 5F 5E C3",
+            "game UI safe area");
+        if (clamp && image.relative_target(clamp + 24) == original_constant &&
+            image.relative_target(clamp + 62) + 8 == image.relative_target(clamp + 70)) {
+            result.ui_safe_area_branch = clamp + 28;
+        } else if (clamp) {
+            std::fputs("cnf-ultrawide: game UI safe area operands did not match\n", stderr);
+        }
+    }
     const auto original_aspect = image.relative_target(result.camera_calls.front() + 1);
     return data.contains(original_constant, sizeof(float)) && image.read<float>(original_constant) == 16.0f / 9.0f &&
         text.contains(original_aspect, 9) && image.read<Byte>(original_aspect + 8) == 0xc3 &&
@@ -178,16 +193,33 @@ bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
 struct HostLayout {
     std::uint32_t composite, mouse_normalize, controller, presenter, output_mode, menu_state;
     std::uint32_t map_update, map_resume, map_controller_path, mouse_xy, mouse_active, map_helpers;
+    bool composite_arguments_verified = false;
     ImageSection read_only_data;
 };
 
-bool resolve_host_layout(const MappedImage& image, HostLayout& result) {
+bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool super_ultrawide) {
     const auto text = image.section(".text");
     const auto data = image.section(".data");
     result.read_only_data = image.section(".rdata");
     result.composite = find_unique(image, text,
         "F2 0F 10 05 ?? ?? ?? ?? F2 0F 11 85 A8 02 00 00 48 8B 07 4C 8D 85 98 02 00 00 "
         "48 89 F9 BA 01 00 00 00 FF 90 A8 00 00 00", "CNF compositor viewport");
+    if (super_ultrawide && result.composite && text.contains(result.composite - 0x900, 0x900)) {
+        const ImageSection setup{result.composite - 0x900, 0x900};
+        const auto arguments = find_matches(image, setup,
+            "4C 89 85 48 02 00 00 48 89 95 40 02 00 00 0F B6 B5 58 03 00 00 8B BD 40 03 00 00 "
+            "48 89 8D 60 02 00 00 4C 8B 31 89 BD BC 02 00 00 40 88 B5 CF 02 00 00");
+        const auto source = find_matches(image, setup,
+            "48 8B 95 48 03 00 00 48 8B 12 49 01 DC 4C 8D 45 A8 4D 89 E1 FF 90 90 00 00 00");
+        const auto viewport = find_matches(image, setup,
+            "48 C7 85 98 02 00 00 00 00 00 00 F3 0F 11 85 A0 02 00 00 F3 0F 11 8D A4 02 00 00");
+        result.composite_arguments_verified = arguments.size() == 1 && source.size() == 1 && viewport.size() == 1 &&
+            arguments.front() < source.front() && source.front() < viewport.front() &&
+            viewport.front() + 27 == result.composite;
+        if (!result.composite_arguments_verified) {
+            std::fputs("cnf-ultrawide: CNF 32:9 compositor arguments were not recognized\n", stderr);
+        }
+    }
     result.mouse_normalize = find_unique(image, text,
         "66 41 0F 6E C4 66 41 0F C4 C7 01 66 0F 61 C0 F3 0F 2A C8 66 0F 72 E0 10 "
         "F3 0F 2A D1 0F 5B C0 0F 14 D1 0F 5E C2", "CNF menu mouse position");

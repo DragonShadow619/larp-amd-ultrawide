@@ -25,3 +25,9 @@ The 3D scene uses the ultrawide aspect ratio and the render scale selected in th
 The map uses the last mouse or controller input, including input before it opens. Moving the mouse, clicking, or scrolling makes the map cursor follow the pointer. Pressing a controller button or moving a stick or trigger switches the cursor back to the center.
 
 To move the mod, copy the `mods\ultrawide` folder, `ultrawide-series-x.cmd`, `ultrawide-series-s.cmd`, and `bin\dxgi.dll` from this package. Both launchers use the original `bin\larp.exe`, the saves in `data\`, the cache in `cache\`, and the shaders and libraries in `bin\`. For a standard launch, use `series-x.cmd` or `series-s.cmd`.
+
+<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/deb31e80-6825-4875-88c6-4f4909bcae99" />
+
+<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/50a15d51-8dbb-4bc1-b277-352503b85874" />
+
+<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/27237f3b-84fc-42a9-8e55-dafbaa4e534d" />

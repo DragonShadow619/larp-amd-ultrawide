@@ -1,0 +1,1 @@
+simply download the ZIP via the green "Code" button -> "Download ZIP" and unpack these files into your main CNF directory. Then use either ultrawide-series-x.cmd for the Series X profile or ultrawide-series-s.cmd for the Series S profile

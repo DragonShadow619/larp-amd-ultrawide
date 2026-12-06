@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+struct ImageSection {
+    std::uint32_t rva = 0;
+    std::uint32_t size = 0;
+
+    bool contains(std::uint32_t start, std::size_t length = 1) const {
+        return start >= rva && length <= size && start - rva <= size - length;
+    }
+};
+
+struct MappedImage {
+    Byte* base;
+    const IMAGE_NT_HEADERS64* header = nullptr;
+
+    explicit MappedImage(Byte* image) : base(image) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(*dos)) ||
+            dos->e_lfanew > 0x1000) return;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+            nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) header = nt;
+    }
+
+    ImageSection section(const char* name) const {
+        if (!header) return {};
+        const auto* section = IMAGE_FIRST_SECTION(header);
+        for (WORD i = 0; i < header->FileHeader.NumberOfSections; ++i, ++section) {
+            if (std::strncmp(reinterpret_cast<const char*>(section->Name), name, IMAGE_SIZEOF_SHORT_NAME) == 0) {
+                return {section->VirtualAddress, section->Misc.VirtualSize};
+            }
+        }
+        return {};
+    }
+
+    template<class T>
+    T read(std::uint32_t rva) const {
+        T value;
+        std::memcpy(&value, base + rva, sizeof(value));
+        return value;
+    }
+
+    std::uint32_t relative_target(std::uint32_t field) const {
+        return field + 4u + static_cast<std::uint32_t>(read<std::int32_t>(field));
+    }
+};
+
+std::vector<std::uint32_t> find_matches(const MappedImage& image, ImageSection section, const char* signature) {
+    std::vector<int> pattern;
+    for (const char* p = signature; *p; p += 2) {
+        if (*p == ' ') ++p;
+        if (*p == '?') {
+            pattern.push_back(-1);
+        } else {
+            const char byte[]{p[0], p[1], '\0'};
+            pattern.push_back(static_cast<int>(std::strtoul(byte, nullptr, 16)));
+        }
+    }
+    std::vector<std::uint32_t> matches;
+    if (pattern.empty() || pattern.front() < 0 || section.size < pattern.size()) return matches;
+    const Byte* cursor = image.base + section.rva;
+    const Byte* end = cursor + section.size - pattern.size() + 1;
+    while (cursor < end) {
+        const auto* candidate = static_cast<const Byte*>(std::memchr(cursor, pattern.front(), end - cursor));
+        if (!candidate) break;
+        if (std::equal(pattern.begin(), pattern.end(), candidate, [](int expected, Byte actual) {
+            return expected < 0 || expected == actual;
+        })) {
+            matches.push_back(static_cast<std::uint32_t>(candidate - image.base));
+        }
+        cursor = candidate + 1;
+    }
+    return matches;
+}
+
+std::uint32_t find_unique(const MappedImage& image, ImageSection section, const char* signature, const char* name) {
+    const auto matches = find_matches(image, section, signature);
+    if (matches.size() == 1) return matches.front();
+    std::fprintf(stderr, "cnf-ultrawide: %s has %zu signature matches (expected one)\n", name, matches.size());
+    return 0;
+}
+
+struct GameLayout {
+    std::uint32_t settings_copy, sdr_mode, aspect_operand, map_center, map_set_active;
+    std::array<std::uint32_t, 5> camera_calls;
+};
+
+bool resolve_game_layout(const MappedImage& image, GameLayout& result) {
+    const auto text = image.section(".text");
+    const auto data = image.section(".rdata");
+    result.settings_copy = find_unique(image, text,
+        "C5 FC 11 86 38 06 00 00 C5 F8 77 E8 ?? ?? ?? ?? 8B 87 80 06 00 00 89 86 80 06 00 00",
+        "game settings copy");
+    const auto modes = find_unique(image, data,
+        "80 07 00 00 38 04 00 00 3C 00 00 00 01 00 00 00 00 0A 00 00 A0 05 00 00 3C 00 00 00 01 00 00 00 "
+        "00 0F 00 00 70 08 00 00 3C 00 00 00 01 00 00 00", "game SDR modes");
+    const auto aspect = find_unique(image, text,
+        "C5 C2 59 0D ?? ?? ?? ?? C5 F2 5E F8 C5 F8 2E 3D ?? ?? ?? ?? 72 25 C5 FA 10 05",
+        "game camera aspect operand");
+    result.map_center = find_unique(image, text,
+        "56 57 48 83 EC 48 48 89 CE 48 8B 49 30 E8 ?? ?? ?? ?? 48 8D 7C 24 28 "
+        "48 8D 90 C0 01 00 00 48 89 F9 E8 ?? ?? ?? ?? 48 83 3F 00 74 1A C4 E2 79 18 05",
+        "game map center");
+    result.map_set_active = find_unique(image, text,
+        "48 81 C1 59 01 00 00 45 31 C0 E9 ?? ?? ?? ?? CC 56 57 53 48 83 EC 30 48 89 CF 48 8B 49 30 48 89 D6",
+        "game map cursor active");
+    constexpr const char* cameras[]{
+        "E8 ?? ?? ?? ?? C5 7A 10 43 30 C5 F8 28 F8 C5 7A 10 4B 34 C5 BA 59 05",
+        "E8 ?? ?? ?? ?? 4C 8B B7 D0 02 00 00 8B 87 B8 03 00 00 C5 F8 28 C8 C5 F2 59 0D",
+        "E8 ?? ?? ?? ?? C5 7A 10 4E 70 48 8B 96 68 02 00 00 48 8D BC 24 90 00 00 00 C5 F8 28 F0",
+        "E8 ?? ?? ?? ?? 48 8B 86 D0 02 00 00 48 8B 0D ?? ?? ?? ?? C5 FA 10 66 70 C5 FA 10 2D",
+        "E8 ?? ?? ?? ?? C5 F8 28 F0 E8 ?? ?? ?? ?? 84 C0 75 15 C5 F8 28 C6 E8 ?? ?? ?? ?? C5 C2 59 0D",
+    };
+    for (std::size_t i = 0; i < result.camera_calls.size(); ++i) {
+        result.camera_calls[i] = find_unique(image, text, cameras[i], "game camera call");
+    }
+    if (!result.settings_copy || !modes || !aspect || !result.map_center || !result.map_set_active ||
+        std::any_of(result.camera_calls.begin(), result.camera_calls.end(), [](auto call) { return !call; })) return false;
+    result.sdr_mode = modes + 32;
+    result.aspect_operand = aspect + 4;
+    const auto original_constant = image.relative_target(result.aspect_operand);
+    const auto original_aspect = image.relative_target(result.camera_calls.front() + 1);
+    return data.contains(original_constant, sizeof(float)) && image.read<float>(original_constant) == 16.0f / 9.0f &&
+        text.contains(original_aspect, 9) && image.read<Byte>(original_aspect + 8) == 0xc3 &&
+        std::all_of(result.camera_calls.begin(), result.camera_calls.end(), [&](auto call) {
+            return image.relative_target(call + 1) == original_aspect;
+        });
+}
+
+struct HostLayout {
+    std::uint32_t composite, mouse_normalize, controller, presenter, output_mode, menu_state;
+    std::uint32_t map_update, map_resume, map_controller_path, mouse_xy, mouse_active, map_helpers;
+    ImageSection read_only_data;
+};
+
+bool resolve_host_layout(const MappedImage& image, HostLayout& result) {
+    const auto text = image.section(".text");
+    const auto data = image.section(".data");
+    result.read_only_data = image.section(".rdata");
+    result.composite = find_unique(image, text,
+        "F2 0F 10 05 ?? ?? ?? ?? F2 0F 11 85 A8 02 00 00 48 8B 07 4C 8D 85 98 02 00 00 "
+        "48 89 F9 BA 01 00 00 00 FF 90 A8 00 00 00", "CNF compositor viewport");
+    result.mouse_normalize = find_unique(image, text,
+        "66 41 0F 6E C4 66 41 0F C4 C7 01 66 0F 61 C0 F3 0F 2A C8 66 0F 72 E0 10 "
+        "F3 0F 2A D1 0F 5B C0 0F 14 D1 0F 5E C2", "CNF menu mouse position");
+    result.controller = find_unique(image, text,
+        "41 56 56 57 53 48 81 EC E8 00 00 00 48 89 54 24 20 48 83 FA 03 0F 87 ?? ?? ?? ?? "
+        "45 89 C2 44 2B 54 D1 04 44 0F B6 1C D1", "CNF controller reader");
+    result.presenter = find_unique(image, text,
+        "44 8B 42 E4 44 8B 4A E8 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 "
+        "44 8B 42 FC 44 8B 0A 41 39 F8 41 0F 47 F8 45 39 F9 45 0F 47 F9 48 83 C0 02 48 83 C2 30 "
+        "48 39 C1 75 C8 41 F6 C6 01 74 18 48 8D 04 40 8B 4C C6 0C 8B 44 C6 10 39 F9 0F 47 F9 "
+        "44 39 F8 44 0F 47 F8", "CNF primary presenter");
+    const auto mode = find_unique(image, text,
+        "48 BF 00 0F 00 00 70 08 00 00 48 89 7C 24 20 48 8B 05 ?? ?? ?? ?? 48 83 F8 02 "
+        "0F 87 ?? ?? ?? ?? 0F B6 15 ?? ?? ?? ?? 0F B6 C2 8D 48 FF", "CNF output descriptor");
+    const auto menu_candidates = find_matches(image, text,
+        "56 57 53 48 83 EC 40 48 8B 35 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? 48 8B 3D ?? ?? ?? ?? "
+        "48 85 FF 0F 84 ?? ?? ?? ?? 0F B6 05 ?? ?? ?? ?? 84 C0");
+    for (const auto candidate : menu_candidates) {
+        const auto frontend = image.relative_target(candidate + 35);
+        // CNF has a similar boolean predicate. The string-returning variant loads a label.
+        if (!text.contains(frontend, 12) || image.read<Byte>(frontend + 7) != 0x74 ||
+            std::memcmp(image.base + frontend + 9, "\x48\x8d\x05", 3) != 0) continue;
+        if (result.menu_state) {
+            std::fputs("cnf-ultrawide: CNF menu state is ambiguous\n", stderr);
+            return false;
+        }
+        result.menu_state = candidate;
+    }
+    if (!result.menu_state) std::fputs("cnf-ultrawide: CNF menu state was not found\n", stderr);
+    result.map_update = find_unique(image, text,
+        "0F B6 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 0F B6 05 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? "
+        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00 00 75 1B", "CNF map update");
+    result.map_resume = find_unique(image, text,
+        "0F 85 ?? ?? ?? ?? 44 89 F0 44 09 F8 0F 84 ?? ?? ?? ?? 41 F6 C6 01 0F 84 ?? ?? ?? ?? "
+        "0F B6 05 ?? ?? ?? ?? 84 C0 74 24 80 BF 59 01 00 00", "CNF map update resume");
+    const auto mouse = find_unique(image, text,
+        "C6 83 8B 04 00 00 02 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 48 C1 E1 20 48 09 C8 48 89 45 D0",
+        "CNF map cursor position");
+    if (!result.composite || !result.mouse_normalize || !result.controller || !result.presenter || !mode ||
+        !result.menu_state || !result.map_update || !result.map_resume || !mouse || !result.read_only_data.size) return false;
+    result.output_mode = mode + 2;
+    result.mouse_active = image.relative_target(result.map_update + 3);
+    result.map_helpers = image.relative_target(result.map_update + 18);
+    result.map_controller_path = image.relative_target(result.map_update + 11);
+    result.mouse_xy = image.relative_target(mouse + 9);
+    // Rust places zero-initialized globals in the virtual tail of the writable section.
+    return data.contains(result.mouse_active) && data.contains(result.map_helpers) &&
+        data.contains(result.mouse_xy, 8) && image.relative_target(mouse + 15) == result.mouse_xy + 4 &&
+        result.map_controller_path == result.map_resume + 6 &&
+        image.relative_target(result.map_resume + 2) == result.map_update + 15;
+}

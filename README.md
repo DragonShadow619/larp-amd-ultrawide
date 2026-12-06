@@ -61,7 +61,9 @@ The DLL source is in `ultrawide.cpp` and `layout.h` and is licensed under GPL-3.
 
 For any individual troubleshooting, contact me on Fluxer - Max200012#6609
 
-<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/deb31e80-6825-4875-88c6-4f4909bcae99" />
+<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/25a898f0-8b6e-4246-8b13-d22a30a5374e" />
+
+<img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/fb5e25fc-ee05-4640-8da9-0238f6446e2e" />
 
 <img width="3440" height="1440" alt="obraz" src="https://github.com/user-attachments/assets/50a15d51-8dbb-4bc1-b277-352503b85874" />
 

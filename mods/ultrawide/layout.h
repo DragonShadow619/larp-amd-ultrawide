@@ -194,7 +194,45 @@ struct HostLayout {
     std::uint32_t composite, mouse_normalize, controller, presenter, output_mode, menu_state;
     std::uint32_t map_update, map_resume, map_controller_path, mouse_xy, mouse_active, map_helpers;
     bool composite_arguments_verified = false;
+    bool composite_draw_verified = false;
+    std::uint32_t root_signature = 0; // CNF's compositor root signature pointer, for the overlay probe.
+    // CNF's ring of 64 shader-visible descriptors for planes: its counter, the descriptor size and the
+    // ring's CPU and GPU starts. The GPU HUD layout takes its own slots from it.
+    std::uint32_t ring_counter = 0, ring_increment = 0, ring_cpu = 0, ring_gpu = 0;
     ImageSection read_only_data;
+};
+
+// CNF's state for a plane, set just before its viewport: the root signature (a global), the
+// pipeline at [rbp+0x2c0], the plane's descriptor table in r15 and the target's RTV at [rbp+0x270].
+constexpr std::size_t composite_state_size = 0x88;
+constexpr std::uint32_t composite_ring_window = 0x200;
+constexpr const char* composite_ring_signature =
+    "BB 01 00 00 00 F0 0F C1 1D ?? ?? ?? ?? 8B 85 50 03 00 00 83 E3 3F 89 45 A8 48 B8 04 00 00 00 88 16 00 00 "
+    "48 89 45 AC F2 0F 10 05 ?? ?? ?? ?? 0F 11 45 B8 4C 8B 25 ?? ?? ?? ?? 0F AF 1D ?? ?? ?? ?? "
+    "4C 8B 3D ?? ?? ?? ?? 49 01 DF";
+constexpr const char* composite_state_signature =
+    "48 8B 07 48 8B 15 ?? ?? ?? ?? 48 89 F9 FF 90 F0 00 00 00 48 8B 07 48 89 F9 48 8B 9D C0 02 00 00 "
+    "48 89 DA FF 90 C8 00 00 00 48 8B 07 48 89 F9 31 D2 4D 89 F8 FF 90 00 01 00 00 48 8B 07 "
+    "48 C7 44 24 20 00 00 00 00 4C 8D 85 70 02 00 00 48 89 F9 BA 01 00 00 00 45 31 C9 FF 90 70 01 00 00 "
+    "44 89 F0 F3 48 0F 2A C0 89 F0 F3 48 0F 2A C8 48 C7 85 98 02 00 00 00 00 00 00 "
+    "F3 0F 11 85 A0 02 00 00 F3 0F 11 8D A4 02 00 00";
+
+// What follows CNF's RSSetViewports call for a plane: the scissor, the topology and the draw of a
+// fullscreen triangle. The HUD layout replaces the whole sequence and draws the UI plane in strips.
+constexpr std::size_t composite_viewport_size = 40;
+constexpr std::size_t composite_draw_size = 130;
+constexpr Byte composite_draw_tail[composite_draw_size - composite_viewport_size]{
+    0x48, 0xc7, 0x85, 0x98, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   // mov qword [rbp+0x298], 0
+    0x4c, 0x89, 0xb5, 0xa0, 0x02, 0x00, 0x00,                           // mov [rbp+0x2a0], r14
+    0x48, 0x8b, 0x07, 0x4c, 0x8d, 0x85, 0x98, 0x02, 0x00, 0x00,         // mov rax, [rdi]; lea r8, [rbp+0x298]
+    0x48, 0x89, 0xf9, 0xba, 0x01, 0x00, 0x00, 0x00,                     // mov rcx, rdi; mov edx, 1
+    0xff, 0x90, 0xb0, 0x00, 0x00, 0x00,                                 // call RSSetScissorRects
+    0x48, 0x8b, 0x07, 0x48, 0x89, 0xf9, 0xba, 0x04, 0x00, 0x00, 0x00,   // mov rax, [rdi]; mov rcx, rdi; mov edx, 4
+    0xff, 0x90, 0xa0, 0x00, 0x00, 0x00,                                 // call IASetPrimitiveTopology
+    0x48, 0x8b, 0x07, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,   // mov rax, [rdi]; mov dword [rsp+0x20], 0
+    0x48, 0x89, 0xf9, 0xba, 0x03, 0x00, 0x00, 0x00,                     // mov rcx, rdi; mov edx, 3
+    0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc9,               // mov r8d, 1; xor r9d, r9d
+    0xff, 0x50, 0x60,                                                   // call DrawInstanced
 };
 
 bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool super_ultrawide) {
@@ -218,6 +256,40 @@ bool resolve_host_layout(const MappedImage& image, HostLayout& result, bool supe
             viewport.front() + 27 == result.composite;
         if (!result.composite_arguments_verified) {
             std::fputs("cnf-ultrawide: CNF 32:9 compositor arguments were not recognized\n", stderr);
+        }
+    }
+    if (result.composite && text.contains(result.composite, composite_draw_size)) {
+        result.composite_draw_verified = std::memcmp(image.base + result.composite + composite_viewport_size,
+            composite_draw_tail, sizeof(composite_draw_tail)) == 0;
+        if (!result.composite_draw_verified) {
+            std::fputs("cnf-ultrawide: CNF compositor draw was not recognized; the HUD stays at 16:9\n", stderr);
+        }
+    }
+    if (result.composite_draw_verified && result.composite > composite_state_size) {
+        const ImageSection state{result.composite - static_cast<std::uint32_t>(composite_state_size),
+            static_cast<std::uint32_t>(composite_state_size)};
+        const auto matches = find_matches(image, state, composite_state_signature);
+        const auto root = matches.size() == 1 ? image.relative_target(state.rva + 6) : 0;
+        if (root && data.contains(root, sizeof(std::uintptr_t))) {
+            result.root_signature = root;
+        } else {
+            std::fputs("cnf-ultrawide: CNF compositor state was not recognized; gaps are filled only in photo mode\n", stderr);
+        }
+        const ImageSection window{result.composite - composite_ring_window, composite_ring_window};
+        const auto ring = find_matches(image, window, composite_ring_signature);
+        if (ring.size() == 1) {
+            const auto at = ring.front();
+            result.ring_counter = image.relative_target(at + 9);
+            result.ring_cpu = image.relative_target(at + 54);
+            result.ring_increment = image.relative_target(at + 61);
+            result.ring_gpu = image.relative_target(at + 68);
+            if (!data.contains(result.ring_counter, 4) || !data.contains(result.ring_increment, 4) ||
+                !data.contains(result.ring_cpu, 8) || !data.contains(result.ring_gpu, 8)) {
+                result.ring_counter = 0;
+            }
+        }
+        if (!result.ring_counter) {
+            std::fputs("cnf-ultrawide: CNF descriptor ring was not recognized; HUD boundaries are placed a few frames late\n", stderr);
         }
     }
     result.mouse_normalize = find_unique(image, text,

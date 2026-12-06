@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,11 @@ namespace {
 
 using Byte = std::uint8_t;
 #include "layout.h"
+#include "overlay_vs.h"
+#include "overlay_ps.h"
+#include "occupancy_ps.h"
+#include "choose_ps.h"
+#include "remap_ps.h"
 
 struct DisplayMode {
     std::uint32_t width;
@@ -34,15 +40,153 @@ struct DisplayMode {
 };
 
 DisplayMode output{3440, 1440};
+HostLayout host_layout{};
+std::uint32_t ultrawide_width = 3440; // The 21:9 width of the selected base resolution.
 char resolution[] = "3440x1440";
 constexpr wchar_t bar_class[] = L"CnfUltrawideBar";
 constexpr std::uint32_t camera_stub_offset = 64;
 constexpr std::uint32_t aspect_stub_offset = 80;
-constexpr std::size_t game_code_size = aspect_stub_offset + sizeof(float);
+constexpr std::uint32_t fov_stub_offset = 84;
+constexpr std::size_t game_code_size = fov_stub_offset + sizeof(float);
+
+// Values of mods\ultrawide\settings.ini, passed by play.ps1 through the environment.
+struct Settings {
+    float fov_scale = 1.0f;
+    enum class Hud : Byte { ratio, ultrawide } hud = Hud::ratio;
+    float hud_aspect = 16.0f / 9.0f; // With Hud::ratio.
+    float hud_edge = 0.25f;
+    enum class GapFill : Byte { automatic, always, never } gap_fill = GapFill::automatic;
+    enum class Seams : Byte { gpu, delayed, fixed } seams = Seams::gpu;
+};
+Settings settings{};
+std::uint32_t hud_width = 0; // In output pixels; ui_width() keeps the HUD at 16:9.
+// Where the compositor puts the UI plane, published by the window worker.
+enum class HudLayout : Byte {
+    centered, // Fullscreen menus, the title and loading screens: the 16:9 plane in the center.
+    gameplay, // The HUD in three strips: the corners move out, the center stays.
+    photo,    // Photo mode: its panel on the left, its hints on the right, nothing between.
+};
+std::atomic<HudLayout> hud_layout{HudLayout::centered};
+
+std::string_view trimmed(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    return text;
+}
+
+bool parse_number(std::string_view text, float& value) {
+    // from_chars ignores the locale. A decimal comma is accepted as well as a point.
+    char buffer[32]{};
+    text = trimmed(text);
+    if (text.empty() || text.size() >= sizeof(buffer)) return false;
+    std::transform(text.begin(), text.end(), buffer, [](char c) { return c == ',' ? '.' : c; });
+    const auto end = buffer + text.size();
+    const auto [last, error] = std::from_chars(buffer, end, value);
+    return error == std::errc{} && last == end && std::isfinite(value);
+}
+
+bool parse_aspect(std::string_view text, Settings& result) {
+    text = trimmed(text);
+    if (text == "21:9") {
+        result.hud = Settings::Hud::ultrawide;
+        return true;
+    }
+    float value = 0.0f;
+    if (const auto colon = text.find(':'); colon != std::string_view::npos) {
+        float width = 0.0f, height = 0.0f;
+        if (!parse_number(text.substr(0, colon), width) || !parse_number(text.substr(colon + 1), height) ||
+            height <= 0.0f) return false;
+        value = width / height;
+    } else if (!parse_number(text, value)) {
+        return false;
+    }
+    if (value < 16.0f / 9.0f - 0.001f || value > 6.0f) return false;
+    result.hud = Settings::Hud::ratio;
+    result.hud_aspect = std::max(value, 16.0f / 9.0f);
+    return true;
+}
+
+template<class Parse>
+void read_setting(const char* variable, const char* name, Parse parse) {
+    char value[64]{};
+    const DWORD length = GetEnvironmentVariableA(variable, value, sizeof(value));
+    if (length == 0) return;
+    if (length >= sizeof(value) || !parse(std::string_view(value, length))) {
+        std::fprintf(stderr, "cnf-ultrawide: settings.ini %s = %s is not valid; the default is used\n", name, value);
+    }
+}
+
+void read_settings() {
+    read_setting("CNF_ULTRAWIDE_FOV_SCALE", "fov_scale", [](std::string_view text) {
+        float value = 0.0f;
+        if (!parse_number(text, value) || value < 0.3f || value > 2.0f) return false;
+        settings.fov_scale = value;
+        return true;
+    });
+    read_setting("CNF_ULTRAWIDE_HUD_ASPECT", "hud_aspect", [](std::string_view text) {
+        return parse_aspect(text, settings);
+    });
+    read_setting("CNF_ULTRAWIDE_HUD_EDGE", "hud_edge", [](std::string_view text) {
+        float value = 0.0f;
+        if (!parse_number(text, value) || value < 0.05f || value > 0.45f) return false;
+        settings.hud_edge = value;
+        return true;
+    });
+    read_setting("CNF_ULTRAWIDE_HUD_GAP_FILL", "hud_gap_fill", [](std::string_view text) {
+        text = trimmed(text);
+        if (text == "auto") settings.gap_fill = Settings::GapFill::automatic;
+        else if (text == "always") settings.gap_fill = Settings::GapFill::always;
+        else if (text == "never") settings.gap_fill = Settings::GapFill::never;
+        else return false;
+        return true;
+    });
+    read_setting("CNF_ULTRAWIDE_HUD_SEAMS", "hud_seams", [](std::string_view text) {
+        text = trimmed(text);
+        if (text == "auto") settings.seams = Settings::Seams::gpu;
+        else if (text == "delayed") settings.seams = Settings::Seams::delayed;
+        else if (text == "fixed") settings.seams = Settings::Seams::fixed;
+        else return false;
+        return true;
+    });
+    const auto requested = settings.hud == Settings::Hud::ultrawide ? ultrawide_width :
+        static_cast<std::uint32_t>(std::lround(output.height * settings.hud_aspect));
+    hud_width = std::clamp(requested, output.ui_width(), output.width);
+    if (hud_width > output.ui_width() && !host_layout.composite_draw_verified) {
+        std::fputs("cnf-ultrawide: hud_aspect needs the recognized CNF compositor draw; the HUD stays at 16:9\n", stderr);
+        hud_width = output.ui_width();
+    }
+}
+
+struct HudStrips {
+    // Horizontal positions of the UI plane's left, center and right strips, in target pixels.
+    std::array<float, 3> origin;      // Left edge of the full 16:9 plane drawn for the strip.
+    std::array<float, 3> left, right; // The part of the target each strip covers.
+};
+
+HudStrips hud_strips(float full_left, float full_width, float ui_width, float spread_width, float edge_part) {
+    // The plane keeps its size: the side strips move out to the HUD width and the center stays.
+    const float center = full_left + (full_width - ui_width) * 0.5f;
+    const float shift = std::max(0.0f, std::min(spread_width, full_width) - ui_width) * 0.5f;
+    const float edge = ui_width * edge_part;
+    HudStrips strips{};
+    strips.origin = {center - shift, center, center + shift};
+    strips.left = {center - shift, center + edge, center + shift + ui_width - edge};
+    strips.right = {center - shift + edge, center + ui_width - edge, center + shift + ui_width};
+    return strips;
+}
+
+// The part of the plane's width each side strip takes, or 0 to keep the plane centered.
+float hud_spread() {
+    if (hud_width <= output.ui_width()) return 0.0f;
+    switch (hud_layout.load(std::memory_order_relaxed)) {
+    case HudLayout::gameplay: return settings.hud_edge;
+    case HudLayout::photo: return 0.5f;
+    default: return 0.0f;
+    }
+}
 
 Byte* host = nullptr;
 Byte* title_image = nullptr;
-HostLayout host_layout{};
 GameLayout game_layout{};
 HMODULE self = nullptr;
 using LoadImage = decltype(&LoadLibraryExW);
@@ -212,6 +356,7 @@ bool select_output_mode() {
         for (const auto& entry : modes) {
             if (std::strcmp(configured_base, entry.base) != 0) continue;
             output = entry.mode;
+            ultrawide_width = entry.mode.width;
             if (double_width) output.width = output.ui_width() * 2;
             std::snprintf(resolution, sizeof(resolution), "%ux%u", output.width, output.height);
             return true;
@@ -253,6 +398,7 @@ std::vector<Patch> game_patches(const MappedImage& image, Byte* code) {
         reinterpret_cast<std::uintptr_t>(code) - reinterpret_cast<std::uintptr_t>(image.base));
     const auto camera_code = settings_code + camera_stub_offset;
     const auto aspect_value = settings_code + aspect_stub_offset;
+    const auto fov_value = settings_code + fov_stub_offset;
     const auto settings_copy = game_layout.settings_copy;
     // Keep the frontend on its 4K authored canvas and use the native output for the scene.
     // Settings copy and SDR mode based on gamingwithhomie/larp PR #182 (GPL-3.0-or-later).
@@ -281,12 +427,17 @@ std::vector<Patch> game_patches(const MappedImage& image, Byte* code) {
     std::memcpy(code + camera_stub_offset, camera_stub.data(), camera_stub.size());
     const float aspect = static_cast<float>(output.width) / output.height;
     std::memcpy(code + aspect_stub_offset, &aspect, sizeof(aspect));
+    // The camera scales its vertical FOV in degrees by this operand over the camera aspect. The
+    // output aspect keeps the 16:9 vertical FOV; fov_scale narrows (below 1) or widens it. The
+    // camera computes the FOV again each frame before this step, so the factor does not build up.
+    const float fov_operand = aspect * settings.fov_scale;
+    std::memcpy(code + fov_stub_offset, &fov_operand, sizeof(fov_operand));
 
     std::vector<Patch> patches{
         {settings_copy, {0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, 0xc5, 0xf8, 0x77}, copy_jump},
         {game_layout.sdr_mode, {0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}, sdr_mode},
         {game_layout.aspect_operand, current_bytes(image, game_layout.aspect_operand, 4),
-            relative(aspect_value, game_layout.aspect_operand + 4)},
+            relative(fov_value, game_layout.aspect_operand + 4)},
     };
     for (const auto call : game_layout.camera_calls) {
         patches.push_back({call + 1, current_bytes(image, call + 1, 4), relative(camera_code, call + 5)});
@@ -303,48 +454,770 @@ std::vector<Patch> game_patches(const MappedImage& image, Byte* code) {
     return patches;
 }
 
+bool fit_ui_plane(D3D12_VIEWPORT& viewport, UINT target_width, UINT target_height, ID3D12Resource* const* plane) {
+    if (target_width != output.width || target_height != output.height) return false;
+    const auto source = (*plane)->GetDesc();
+    if (source.Height == 0 || source.Width * 9 != static_cast<UINT64>(source.Height) * 16) return false;
+    viewport.Width = static_cast<float>(output.ui_width());
+    viewport.TopLeftX = (static_cast<float>(output.width) - viewport.Width) * 0.5f;
+    static std::atomic_flag logged{};
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        std::fprintf(stderr, "cnf-ultrawide: %llux%u UI plane fitted to %.0fx%.0f at x=%.0f\n",
+            static_cast<unsigned long long>(source.Width), source.Height,
+            viewport.Width, viewport.Height, viewport.TopLeftX);
+    }
+    return true;
+}
+
+bool fit_super_ultrawide_plane(D3D12_VIEWPORT& viewport, ID3D12Resource* const* plane, UINT blend) {
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    const float ui_width = viewport.Height * 16.0f / 9.0f;
+    if (!blend || viewport.Width <= ui_width) return false;
+    // The title presents the 16:9 UI as the blended plane. Its allocation can differ from its layout.
+    const float target_width = viewport.Width;
+    viewport.TopLeftX += (target_width - ui_width) * 0.5f;
+    viewport.Width = ui_width;
+    static std::atomic_flag logged{};
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        const auto source = (*plane)->GetDesc();
+        std::fprintf(stderr, "cnf-ultrawide: 32:9 overlay %llux%u fitted to %.0fx%.0f at x=%.0f in %.0fx%.0f\n",
+            static_cast<unsigned long long>(source.Width), source.Height,
+            viewport.Width, viewport.Height, viewport.TopLeftX, target_width, viewport.Height);
+    }
+    return true;
+}
+
 void set_composite_viewport(ID3D12GraphicsCommandList* list, UINT target_width, UINT target_height,
                             ID3D12Resource* const* plane) {
     D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target_width), static_cast<float>(target_height), 0.0f, 1.0f};
-    if (target_width == output.width && target_height == output.height) {
-        const auto source = (*plane)->GetDesc();
-        if (source.Height > 0 && source.Width * 9 == static_cast<UINT64>(source.Height) * 16) {
-            viewport.Width = static_cast<float>(output.ui_width());
-            viewport.TopLeftX = (static_cast<float>(output.width) - viewport.Width) * 0.5f;
-            static std::atomic_flag logged{};
-            if (!logged.test_and_set(std::memory_order_relaxed)) {
-                std::fprintf(stderr, "cnf-ultrawide: %llux%u UI plane fitted to %.0fx%.0f at x=%.0f\n",
-                    static_cast<unsigned long long>(source.Width), source.Height,
-                    viewport.Width, viewport.Height, viewport.TopLeftX);
-            }
-        }
-    }
+    fit_ui_plane(viewport, target_width, target_height, plane);
     list->RSSetViewports(1, &viewport);
 }
 
 void set_super_ultrawide_viewport(ID3D12GraphicsCommandList* list, D3D12_VIEWPORT* viewport,
                                  ID3D12Resource* const* plane, UINT blend) {
-    viewport->MinDepth = 0.0f;
-    viewport->MaxDepth = 1.0f;
-    const float ui_width = viewport->Height * 16.0f / 9.0f;
-    if (blend && viewport->Width > ui_width) {
-        // The title presents the 16:9 UI as the blended plane. Its allocation can differ from its layout.
-        const float target_width = viewport->Width;
-        viewport->TopLeftX += (target_width - ui_width) * 0.5f;
-        viewport->Width = ui_width;
-        static std::atomic_flag logged{};
-        if (!logged.test_and_set(std::memory_order_relaxed)) {
-            const auto source = (*plane)->GetDesc();
-            std::fprintf(stderr, "cnf-ultrawide: 32:9 overlay %llux%u fitted to %.0fx%.0f at x=%.0f in %.0fx%.0f\n",
-                static_cast<unsigned long long>(source.Width), source.Height,
-                viewport->Width, viewport->Height, viewport->TopLeftX, target_width, viewport->Height);
-        }
-    }
+    fit_super_ultrawide_plane(*viewport, plane, blend);
     list->RSSetViewports(1, viewport);
 }
 
+LONG pixel(float position) {
+    return static_cast<LONG>(std::lround(position));
+}
+
+void fill_seam(ID3D12GraphicsCommandList* list, const D3D12_VIEWPORT& plane, LONG left, LONG right,
+               const D3D12_RECT& full, float screen_center) {
+    // Fill the gap between two strips with the plane's outermost columns, stretched: screen fades,
+    // dimming and panel backgrounds reach the edges, but HUD icons keep clear of them. An icon that
+    // crosses a seam then skips the gap instead of being smeared across it.
+    constexpr float band = 0.003f; // The part of the plane's width stretched over each piece.
+    constexpr float margin = 256.0f;
+    for (LONG x = left; x < right;) {
+        const float start = static_cast<float>(x);
+        const bool left_side = start < screen_center;
+        const float column = left_side ? band : 1.0f - band;
+        // The viewport must stay within D3D12's bounds of -32768 to 32767: a narrow band needs a wide
+        // viewport, so the gap is filled in pieces.
+        const float width = std::min(30000.0f, left_side ? (32767.0f - margin - start) / (1.0f - column) :
+            (32768.0f - margin + start) / column);
+        LONG end = std::min(right, x + std::max<LONG>(1, static_cast<LONG>(band * width)));
+        if (left_side && screen_center < static_cast<float>(end)) end = std::max(x + 1, pixel(screen_center));
+        const float middle = (start + static_cast<float>(end)) * 0.5f;
+        D3D12_VIEWPORT stretched = plane;
+        stretched.Width = width;
+        stretched.TopLeftX = middle - column * width;
+        if (stretched.TopLeftX >= -32768.0f && stretched.TopLeftX + width <= 32767.0f) {
+            const D3D12_RECT area{x, full.top, end, full.bottom};
+            list->RSSetViewports(1, &stretched);
+            list->RSSetScissorRects(1, &area);
+            list->DrawInstanced(3, 1, 0, 0);
+        }
+        x = end;
+    }
+}
+
+// Decides on the GPU, each frame, whether the UI plane carries a fullscreen overlay: overlay.hlsl
+// writes 1 into a 1x1 target when the plane's corners are covered, and the value is copied into a
+// buffer that predicates the gap fills. The fills themselves use CNF's pipeline, as the strips do.
+struct OverlayProbe {
+    bool tried = false;
+    bool ready = false;
+    ID3D12RootSignature* root = nullptr;
+    ID3D12PipelineState* pipeline = nullptr;
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE view{};
+    ID3D12Resource* target = nullptr;
+    ID3D12Resource* predicate = nullptr;
+    D3D12_RESOURCE_STATES predicate_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    // The occupancy map: rendered each frame, copied into a ring of readback buffers and read on the
+    // CPU when the GPU has had time to finish it, a few frames later.
+    ID3D12PipelineState* occupancy = nullptr;
+    ID3D12Resource* cells = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cells_view{};
+    std::array<ID3D12Resource*, 4> readback{};
+    std::array<const std::uint32_t*, 4> mapped{};
+    std::uint64_t frames = 0;
+    std::uint64_t resume = 0; // The first map rendered since the strips came back after a menu.
+};
+OverlayProbe probe{};
+constexpr UINT occupancy_columns = 256; // As in overlay.hlsl.
+constexpr UINT occupancy_bands = 60;
+constexpr UINT occupancy_pitch = occupancy_columns * sizeof(std::uint32_t);
+
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = resource;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    return barrier;
+}
+
+bool create_probe(ID3D12GraphicsCommandList* list) {
+    ID3D12Device* device = nullptr;
+    if (FAILED(list->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device)))) return false;
+    struct Release {
+        ID3D12Device* device;
+        ~Release() { device->Release(); }
+    } release{device};
+
+    using Serialize = HRESULT (WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto d3d12 = GetModuleHandleW(L"d3d12.dll");
+    const auto serialize = d3d12 ? reinterpret_cast<Serialize>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    if (!serialize) return false;
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable = {1, &range};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT serialized = serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    if (errors) errors->Release();
+    if (FAILED(serialized)) return false;
+    const HRESULT rooted = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+        __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&probe.root));
+    blob->Release();
+    if (FAILED(rooted)) return false;
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = probe.root;
+    pipeline.VS = {overlay_vs, sizeof(overlay_vs)};
+    pipeline.PS = {overlay_ps, sizeof(overlay_ps)};
+    pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pipeline.SampleMask = UINT_MAX;
+    pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pipeline.RasterizerState.DepthClipEnable = TRUE;
+    pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pipeline.NumRenderTargets = 1;
+    pipeline.RTVFormats[0] = DXGI_FORMAT_R32_UINT;
+    pipeline.SampleDesc.Count = 1;
+    if (FAILED(device->CreateGraphicsPipelineState(&pipeline, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(&probe.pipeline)))) return false;
+    pipeline.PS = {occupancy_ps, sizeof(occupancy_ps)};
+    if (FAILED(device->CreateGraphicsPipelineState(&pipeline, __uuidof(ID3D12PipelineState),
+            reinterpret_cast<void**>(&probe.occupancy)))) return false;
+
+    const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&heap, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&probe.heap)))) {
+        return false;
+    }
+    probe.view = probe.heap->GetCPUDescriptorHandleForHeapStart();
+    probe.cells_view = probe.view;
+    probe.cells_view.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    const D3D12_HEAP_PROPERTIES local{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = 1;
+    texture.Height = 1;
+    texture.DepthOrArraySize = 1;
+    texture.MipLevels = 1;
+    texture.Format = DXGI_FORMAT_R32_UINT;
+    texture.SampleDesc.Count = 1;
+    texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probe.target)))) return false;
+    device->CreateRenderTargetView(probe.target, nullptr, probe.view);
+    texture.Width = occupancy_columns;
+    texture.Height = occupancy_bands;
+    if (FAILED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probe.cells)))) return false;
+    device->CreateRenderTargetView(probe.cells, nullptr, probe.cells_view);
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_HEAP_PROPERTIES readable{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC readback = buffer;
+    readback.Width = occupancy_pitch * occupancy_bands;
+    for (std::size_t i = 0; i < probe.readback.size(); ++i) {
+        void* memory = nullptr;
+        if (FAILED(device->CreateCommittedResource(&readable, D3D12_HEAP_FLAG_NONE, &readback, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probe.readback[i]))) ||
+            FAILED(probe.readback[i]->Map(0, nullptr, &memory))) return false;
+        probe.mapped[i] = static_cast<const std::uint32_t*>(memory);
+    }
+    return SUCCEEDED(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+        nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&probe.predicate)));
+}
+
+// Runs the overlay probe (when overlay is set) and the occupancy map. Returns whether the overlay
+// predicate was written this frame.
+bool probe_overlay(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DESCRIPTOR_HANDLE table, bool overlay) {
+    if (!host_layout.root_signature) return false;
+    if (!probe.tried) {
+        probe.tried = true;
+        probe.ready = create_probe(list);
+        std::fputs(probe.ready ? "cnf-ultrawide: HUD gap fill follows fullscreen overlays\n" :
+            "cnf-ultrawide: the overlay probe could not be created; gaps are filled only in photo mode\n", stderr);
+    }
+    if (!probe.ready) return false;
+    list->SetGraphicsRootSignature(probe.root);
+    list->SetGraphicsRootDescriptorTable(0, table);
+
+    // The occupancy map, into the next readback buffer of the ring.
+    list->OMSetRenderTargets(1, &probe.cells_view, FALSE, nullptr);
+    list->SetPipelineState(probe.occupancy);
+    const D3D12_VIEWPORT map{0.0f, 0.0f, static_cast<float>(occupancy_columns), static_cast<float>(occupancy_bands), 0.0f, 1.0f};
+    const D3D12_RECT map_area{0, 0, static_cast<LONG>(occupancy_columns), static_cast<LONG>(occupancy_bands)};
+    list->RSSetViewports(1, &map);
+    list->RSSetScissorRects(1, &map_area);
+    list->DrawInstanced(3, 1, 0, 0);
+    D3D12_RESOURCE_BARRIER barriers[2]{
+        transition(probe.cells, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+    };
+    list->ResourceBarrier(1, barriers);
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = probe.readback[probe.frames % probe.readback.size()];
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    destination.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, occupancy_columns, occupancy_bands, 1, occupancy_pitch};
+    D3D12_TEXTURE_COPY_LOCATION source{};
+    source.pResource = probe.cells;
+    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    barriers[0] = transition(probe.cells, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    list->ResourceBarrier(1, barriers);
+    ++probe.frames;
+
+    if (overlay) {
+        list->OMSetRenderTargets(1, &probe.view, FALSE, nullptr);
+        list->SetPipelineState(probe.pipeline);
+        const D3D12_VIEWPORT one{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        const D3D12_RECT pixel_area{0, 0, 1, 1};
+        list->RSSetViewports(1, &one);
+        list->RSSetScissorRects(1, &pixel_area);
+        list->DrawInstanced(3, 1, 0, 0);
+        barriers[0] = transition(probe.target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barriers[1] = transition(probe.predicate, probe.predicate_state, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(probe.predicate_state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2, barriers);
+        destination.pResource = probe.predicate;
+        destination.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+        source.pResource = probe.target;
+        list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        barriers[0] = transition(probe.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        barriers[1] = transition(probe.predicate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+        list->ResourceBarrier(2, barriers);
+        probe.predicate_state = D3D12_RESOURCE_STATE_PREDICATION;
+    }
+
+    // Put back CNF's target, root signature, pipeline and the plane's descriptor table.
+    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + 0x270), FALSE, nullptr);
+    list->SetGraphicsRootSignature(*reinterpret_cast<ID3D12RootSignature* const*>(host + host_layout.root_signature));
+    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + 0x2c0));
+    list->SetGraphicsRootDescriptorTable(0, table);
+    return overlay;
+}
+
+// The oldest occupancy map of the ring, which the GPU has finished, or null in the first frames.
+const std::uint32_t* finished_occupancy() {
+    if (!probe.ready || probe.frames < probe.resume + probe.readback.size()) return nullptr;
+    return probe.mapped[probe.frames % probe.readback.size()];
+}
+
+struct BandSeams {
+    std::array<float, occupancy_bands> left, right; // The plane columns where the strips meet, 0 to 1.
+};
+
+void place_seam(const std::uint32_t* cells, float nominal, float lowest, float highest, std::array<float, occupancy_bands>& seams) {
+    // Bands where something crosses the nominal boundary, and their neighbors that do too, form one
+    // group: its boundary moves to the clear column nearest the nominal one, so an element stays whole.
+    const auto column = static_cast<UINT>(std::clamp(nominal * occupancy_columns, 0.0f, occupancy_columns - 1.0f));
+    const auto first = static_cast<UINT>(std::ceil(lowest * occupancy_columns));
+    const auto last = static_cast<UINT>(std::floor(highest * occupancy_columns));
+    const auto filled = [cells](UINT band, UINT x) { return cells[band * occupancy_columns + x] != 0; };
+    for (UINT band = 0; band < occupancy_bands;) {
+        seams[band] = nominal;
+        if (!filled(band, column)) {
+            ++band;
+            continue;
+        }
+        // Up to two clear bands between filled ones still join the group: lines of a text without a
+        // background have clear rows between them.
+        UINT end = band;
+        while (end < occupancy_bands) {
+            if (filled(end, column)) ++end;
+            else if (end + 1 < occupancy_bands && filled(end + 1, column)) end += 2;
+            else if (end + 2 < occupancy_bands && filled(end + 2, column)) end += 3;
+            else break;
+        }
+        float best = nominal;
+        float distance = 2.0f;
+        for (UINT x = first; x <= last && x < occupancy_columns; ++x) {
+            bool clear = true;
+            for (UINT b = band; b < end && clear; ++b) clear = !filled(b, x);
+            const float position = (x + 0.5f) / occupancy_columns;
+            if (clear && std::fabs(position - nominal) < distance) {
+                best = position;
+                distance = std::fabs(position - nominal);
+            }
+        }
+        for (UINT b = band; b < end; ++b) seams[b] = best;
+        band = end;
+    }
+}
+
+// The spread HUD built on the GPU in the frame it is shown (remap.hlsl): the occupancy map, the
+// boundaries chosen from it, and the plane rearranged into a wider image that CNF then draws with
+// its own pipeline. The descriptors come from CNF's own ring, so no descriptor heap changes.
+struct GpuLayout {
+    bool tried = false;
+    bool ready = false;
+    ID3D12Device* device = nullptr;
+    ID3D12RootSignature* root = nullptr;
+    ID3D12PipelineState* occupancy = nullptr;
+    ID3D12PipelineState* choose = nullptr;
+    ID3D12PipelineState* remap = nullptr;
+    DXGI_FORMAT remap_format = DXGI_FORMAT_UNKNOWN;
+    ID3D12DescriptorHeap* targets = nullptr; // Render target views: the map, the boundaries, the image.
+    UINT target_size = 0;
+    ID3D12Resource* cells = nullptr;
+    ID3D12Resource* seams = nullptr;
+    ID3D12Resource* image = nullptr;
+    UINT image_width = 0;
+    UINT image_height = 0;
+    DXGI_FORMAT image_format = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_STATES image_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    // Copies of the map and the boundaries, read a few frames later to check the GPU against place_seam.
+    std::array<ID3D12Resource*, 4> readback{};
+    std::array<const Byte*, 4> mapped{};
+    std::uint64_t frames = 0;
+    std::uint64_t resume = 0;
+    std::uint64_t checks = 0;
+    bool mismatch_logged = false;
+};
+GpuLayout gpu{};
+constexpr UINT seams_offset = occupancy_pitch * occupancy_bands; // Of the boundaries in a readback buffer.
+
+struct LayoutConstants {
+    float nominal_left, nominal_right, lowest_left, highest_left, lowest_right, highest_right, shift;
+    std::uint32_t mode;
+};
+
+D3D12_CPU_DESCRIPTOR_HANDLE target_view(UINT index) {
+    auto handle = gpu.targets->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += static_cast<SIZE_T>(index) * gpu.target_size;
+    return handle;
+}
+
+ID3D12Resource* create_texture(DXGI_FORMAT format, UINT width, UINT height, UINT view) {
+    const D3D12_HEAP_PROPERTIES local{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = width;
+    texture.Height = height;
+    texture.DepthOrArraySize = 1;
+    texture.MipLevels = 1;
+    texture.Format = format;
+    texture.SampleDesc.Count = 1;
+    texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(gpu.device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource)))) return nullptr;
+    gpu.device->CreateRenderTargetView(resource, nullptr, target_view(view));
+    return resource;
+}
+
+ID3D12PipelineState* create_pass(const void* shader, std::size_t size, DXGI_FORMAT format) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = gpu.root;
+    pipeline.VS = {overlay_vs, sizeof(overlay_vs)};
+    pipeline.PS = {shader, size};
+    pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pipeline.SampleMask = UINT_MAX;
+    pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pipeline.RasterizerState.DepthClipEnable = TRUE;
+    pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pipeline.NumRenderTargets = 1;
+    pipeline.RTVFormats[0] = format;
+    pipeline.SampleDesc.Count = 1;
+    ID3D12PipelineState* state = nullptr;
+    return SUCCEEDED(gpu.device->CreateGraphicsPipelineState(&pipeline, __uuidof(ID3D12PipelineState),
+        reinterpret_cast<void**>(&state))) ? state : nullptr;
+}
+
+bool create_gpu_layout(ID3D12GraphicsCommandList* list) {
+    if (FAILED(list->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&gpu.device)))) return false;
+    using Serialize = HRESULT (WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto d3d12 = GetModuleHandleW(L"d3d12.dll");
+    const auto serialize = d3d12 ? reinterpret_cast<Serialize>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    if (!serialize) return false;
+    D3D12_DESCRIPTOR_RANGE ranges[3]{};
+    D3D12_ROOT_PARAMETER parameters[4]{};
+    for (UINT i = 0; i < 3; ++i) {
+        ranges[i] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, i, 0, 0};
+        parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[i].DescriptorTable = {1, &ranges[i]};
+        parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[3].Constants = {0, 0, sizeof(LayoutConstants) / 4};
+    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{4, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const HRESULT serialized = serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    if (errors) errors->Release();
+    if (FAILED(serialized)) return false;
+    const HRESULT rooted = gpu.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+        __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&gpu.root));
+    blob->Release();
+    if (FAILED(rooted)) return false;
+    gpu.occupancy = create_pass(occupancy_ps, sizeof(occupancy_ps), DXGI_FORMAT_R32_UINT);
+    gpu.choose = create_pass(choose_ps, sizeof(choose_ps), DXGI_FORMAT_R32_FLOAT);
+    if (!gpu.occupancy || !gpu.choose) return false;
+
+    const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (FAILED(gpu.device->CreateDescriptorHeap(&heap, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&gpu.targets)))) {
+        return false;
+    }
+    gpu.target_size = gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    gpu.cells = create_texture(DXGI_FORMAT_R32_UINT, occupancy_columns, occupancy_bands, 0);
+    gpu.seams = create_texture(DXGI_FORMAT_R32_FLOAT, occupancy_bands, 2, 1);
+    if (!gpu.cells || !gpu.seams) return false;
+
+    const D3D12_HEAP_PROPERTIES readable{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = seams_offset + 2 * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    for (std::size_t i = 0; i < gpu.readback.size(); ++i) {
+        void* memory = nullptr;
+        if (FAILED(gpu.device->CreateCommittedResource(&readable, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&gpu.readback[i]))) ||
+            FAILED(gpu.readback[i]->Map(0, nullptr, &memory))) return false;
+        gpu.mapped[i] = static_cast<const Byte*>(memory);
+    }
+    return true;
+}
+
+bool prepare_image(DXGI_FORMAT format, UINT width, UINT height) {
+    // A resource or pipeline the GPU may still use is kept rather than released; this only happens
+    // when the plane's size or format changes.
+    if (format != gpu.remap_format) {
+        const auto remap = create_pass(remap_ps, sizeof(remap_ps), format);
+        if (!remap) return false;
+        gpu.remap = remap;
+        gpu.remap_format = format;
+    }
+    if (gpu.image && gpu.image_format == format && gpu.image_width == width && gpu.image_height == height) return true;
+    const auto image = create_texture(format, width, height, 2);
+    if (!image) return false;
+    gpu.image = image;
+    gpu.image_format = format;
+    gpu.image_width = width;
+    gpu.image_height = height;
+    gpu.image_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    std::fprintf(stderr, "cnf-ultrawide: GPU HUD image %ux%u, format %d\n", width, height, static_cast<int>(format));
+    return true;
+}
+
+struct RingSlot {
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+};
+
+RingSlot ring_slot() {
+    // As CNF takes a slot for a plane: the counter's next value modulo 64, times the descriptor size.
+    const auto counter = reinterpret_cast<volatile LONG*>(host + host_layout.ring_counter);
+    const auto index = static_cast<UINT>(InterlockedExchangeAdd(counter, 1)) & 63u;
+    const auto offset = index * *reinterpret_cast<const UINT*>(host + host_layout.ring_increment);
+    return {{*reinterpret_cast<const SIZE_T*>(host + host_layout.ring_cpu) + offset},
+            {*reinterpret_cast<const UINT64*>(host + host_layout.ring_gpu) + offset}};
+}
+
+void check_gpu_seams(float edge) {
+    // The copies four frames back are finished. Compare the GPU's boundaries with place_seam's.
+    if (gpu.frames < gpu.resume + gpu.readback.size() || gpu.frames % 15 != 0) return;
+    const Byte* copy = gpu.mapped[gpu.frames % gpu.readback.size()];
+    const auto cells = reinterpret_cast<const std::uint32_t*>(copy);
+    BandSeams expected{};
+    place_seam(cells, edge, 0.04f, 0.48f, expected.left);
+    place_seam(cells, 1.0f - edge, 0.52f, 0.96f, expected.right);
+    const auto left = reinterpret_cast<const float*>(copy + seams_offset);
+    const auto right = reinterpret_cast<const float*>(copy + seams_offset + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    ++gpu.checks;
+    for (UINT band = 0; band < occupancy_bands; ++band) {
+        if (std::fabs(left[band] - expected.left[band]) > 1e-4f || std::fabs(right[band] - expected.right[band]) > 1e-4f) {
+            if (!gpu.mismatch_logged) {
+                gpu.mismatch_logged = true;
+                std::fprintf(stderr, "cnf-ultrawide: GPU seams differ from place_seam at band %u: %.4f/%.4f, expected %.4f/%.4f\n",
+                    band, left[band], right[band], expected.left[band], expected.right[band]);
+            }
+            return;
+        }
+    }
+    if (gpu.checks % 120 == 1) {
+        std::fprintf(stderr, "cnf-ultrawide: GPU seams match place_seam (%llu checks)\n", static_cast<unsigned long long>(gpu.checks));
+    }
+}
+
+void transition_all(ID3D12GraphicsCommandList* list, std::initializer_list<D3D12_RESOURCE_BARRIER> barriers) {
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.begin());
+}
+
+bool draw_gpu_layout(ID3D12GraphicsCommandList* list, Byte* frame, D3D12_GPU_DESCRIPTOR_HANDLE table,
+                     const D3D12_VIEWPORT& viewport, const D3D12_RECT& full, float center, float hud_px,
+                     float edge, bool fixed) {
+    if (!host_layout.ring_counter || !host_layout.root_signature) return false;
+    if (!gpu.tried) {
+        gpu.tried = true;
+        gpu.ready = create_gpu_layout(list);
+        std::fputs(gpu.ready ? "cnf-ultrawide: HUD boundaries are placed on the GPU in the frame they are shown\n" :
+            "cnf-ultrawide: the GPU HUD layout could not be created; boundaries are placed a few frames late\n", stderr);
+    }
+    if (!gpu.ready) return false;
+    const auto plane = (**reinterpret_cast<ID3D12Resource* const* const*>(frame + 0x348))->GetDesc();
+    const auto format = *reinterpret_cast<const DXGI_FORMAT*>(frame + 0x350);
+    const auto width = static_cast<UINT>(plane.Width);
+    const auto image_width = static_cast<UINT>(std::lround(plane.Width * (hud_px / viewport.Width)));
+    if (image_width <= width || !prepare_image(format, image_width, plane.Height)) {
+        static std::atomic_flag logged{};
+        if (!logged.test_and_set()) std::fprintf(stderr, "cnf-ultrawide: GPU HUD image unavailable for format %d\n", static_cast<int>(format));
+        return false;
+    }
+
+    const auto cells_slot = ring_slot();
+    const auto seams_slot = ring_slot();
+    const auto image_slot = ring_slot();
+    gpu.device->CreateShaderResourceView(gpu.cells, nullptr, cells_slot.cpu);
+    gpu.device->CreateShaderResourceView(gpu.seams, nullptr, seams_slot.cpu);
+    gpu.device->CreateShaderResourceView(gpu.image, nullptr, image_slot.cpu);
+    const std::uint32_t fill = settings.gap_fill == Settings::GapFill::always ? 1u :
+        settings.gap_fill == Settings::GapFill::never ? 2u : 0u;
+    const LayoutConstants constants{edge, 1.0f - edge, 0.04f, 0.48f, 0.52f, 0.96f,
+        (image_width - width) * 0.5f, (fixed ? 1u : 0u) | (fill << 1)};
+
+    list->SetGraphicsRootSignature(gpu.root);
+    list->SetGraphicsRootDescriptorTable(0, table);
+    list->SetGraphicsRoot32BitConstants(3, sizeof(constants) / 4, &constants, 0);
+    if (gpu.image_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        transition_all(list, {transition(gpu.image, gpu.image_state, D3D12_RESOURCE_STATE_RENDER_TARGET)});
+    }
+    const auto pass = [list](ID3D12PipelineState* state, UINT target, UINT pass_width, UINT pass_height) {
+        const auto view = target_view(target);
+        const D3D12_VIEWPORT area{0.0f, 0.0f, static_cast<float>(pass_width), static_cast<float>(pass_height), 0.0f, 1.0f};
+        const D3D12_RECT rect{0, 0, static_cast<LONG>(pass_width), static_cast<LONG>(pass_height)};
+        list->OMSetRenderTargets(1, &view, FALSE, nullptr);
+        list->SetPipelineState(state);
+        list->RSSetViewports(1, &area);
+        list->RSSetScissorRects(1, &rect);
+        list->DrawInstanced(3, 1, 0, 0);
+    };
+    constexpr auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    pass(gpu.occupancy, 0, occupancy_columns, occupancy_bands);
+    transition_all(list, {transition(gpu.cells, D3D12_RESOURCE_STATE_RENDER_TARGET, read)});
+    list->SetGraphicsRootDescriptorTable(1, cells_slot.gpu);
+    pass(gpu.choose, 1, occupancy_bands, 2);
+    transition_all(list, {transition(gpu.seams, D3D12_RESOURCE_STATE_RENDER_TARGET, read)});
+
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = gpu.readback[gpu.frames % gpu.readback.size()];
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    destination.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, occupancy_columns, occupancy_bands, 1, occupancy_pitch};
+    D3D12_TEXTURE_COPY_LOCATION source{};
+    source.pResource = gpu.cells;
+    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    destination.PlacedFootprint = {seams_offset, {DXGI_FORMAT_R32_FLOAT, occupancy_bands, 2, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT}};
+    source.pResource = gpu.seams;
+    list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+
+    list->SetGraphicsRootDescriptorTable(2, seams_slot.gpu);
+    pass(gpu.remap, 2, image_width, plane.Height);
+    transition_all(list, {
+        transition(gpu.image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        transition(gpu.cells, read, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        transition(gpu.seams, read, D3D12_RESOURCE_STATE_RENDER_TARGET),
+    });
+    gpu.image_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    ++gpu.frames;
+
+    // CNF's draw of the wider image over the HUD's width, with its target, root signature and pipeline.
+    list->OMSetRenderTargets(1, reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(frame + 0x270), FALSE, nullptr);
+    list->SetGraphicsRootSignature(*reinterpret_cast<ID3D12RootSignature* const*>(host + host_layout.root_signature));
+    list->SetPipelineState(*reinterpret_cast<ID3D12PipelineState* const*>(frame + 0x2c0));
+    list->SetGraphicsRootDescriptorTable(0, image_slot.gpu);
+    D3D12_VIEWPORT wide = viewport;
+    wide.TopLeftX = center - hud_px * 0.5f;
+    wide.Width = hud_px;
+    list->RSSetViewports(1, &wide);
+    list->RSSetScissorRects(1, &full);
+    list->DrawInstanced(3, 1, 0, 0);
+    if (!fixed) check_gpu_seams(edge);
+    return true;
+}
+
+void composite_plane(ID3D12GraphicsCommandList* list, Byte* frame, std::uint64_t target, UINT target_height,
+                     D3D12_GPU_DESCRIPTOR_HANDLE table) {
+    // Called in place of CNF's viewport, scissor, topology and draw for one plane. frame is CNF's RBP.
+    const auto target_width = static_cast<UINT>(target);
+    const D3D12_RECT full{0, 0, static_cast<LONG>(target_width), static_cast<LONG>(target >> 32)};
+    const auto plane = *reinterpret_cast<ID3D12Resource* const* const*>(frame + 0x348);
+    D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target_width), static_cast<float>(target_height), 0.0f, 1.0f};
+    bool ui;
+    if (output.super_ultrawide() && host_layout.composite_arguments_verified) {
+        // Use CNF's initialized target viewport and the same blend flag as its pipeline.
+        std::memcpy(&viewport, frame + 0x298, sizeof(viewport));
+        ui = fit_super_ultrawide_plane(viewport, plane, frame[0x2cf]);
+    } else {
+        ui = fit_ui_plane(viewport, target_width, target_height, plane);
+    }
+    std::memcpy(frame + 0x298, &full, sizeof(full)); // CNF leaves its scissor rectangle here.
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &full);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const float edge = ui ? hud_spread() : 0.0f;
+    static bool was_spread = false; // The maps made before a menu opened do not describe the HUD after it.
+    if (ui) {
+        if (edge > 0.0f && !was_spread) {
+            probe.resume = probe.frames;
+            gpu.resume = gpu.frames;
+        }
+        was_spread = edge > 0.0f;
+    }
+    if (edge <= 0.0f) {
+        list->DrawInstanced(3, 1, 0, 0);
+        return;
+    }
+
+    // The fitted viewport is centered in the target: recover the target's extent around it.
+    const float center = viewport.TopLeftX + viewport.Width * 0.5f;
+    const float full_width = std::min(center, static_cast<float>(target_width) - center) * 2.0f;
+    const float spread = static_cast<float>(hud_width) * viewport.Height / static_cast<float>(output.height);
+    const auto strips = hud_strips(center - full_width * 0.5f, full_width, viewport.Width, spread, edge);
+    const bool photo = hud_layout.load(std::memory_order_relaxed) == HudLayout::photo;
+    if (settings.seams == Settings::Seams::gpu &&
+        draw_gpu_layout(list, frame, table, viewport, full, center, std::min(spread, full_width), edge, photo)) {
+        static std::atomic_flag logged{};
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "cnf-ultrawide: HUD spread to %.0f px on the GPU\n", std::min(spread, full_width));
+        }
+        return;
+    }
+    // Gaps are filled only while a fullscreen overlay covers the plane, so HUD icons skip them.
+    const bool moving_seams = !photo && settings.seams != Settings::Seams::fixed;
+    bool fill = settings.gap_fill == Settings::GapFill::always;
+    bool predicated = false;
+    if (settings.gap_fill == Settings::GapFill::automatic || moving_seams) {
+        predicated = probe_overlay(list, frame, table, settings.gap_fill == Settings::GapFill::automatic);
+        if (settings.gap_fill == Settings::GapFill::automatic) fill = predicated || photo;
+    }
+
+    // Where the strips meet in each band of rows: in a clear column near the nominal boundary.
+    BandSeams seams{};
+    seams.left.fill(edge);
+    seams.right.fill(1.0f - edge);
+    if (const auto cells = moving_seams ? finished_occupancy() : nullptr) {
+        place_seam(cells, edge, 0.04f, 0.48f, seams.left);
+        place_seam(cells, 1.0f - edge, 0.52f, 0.96f, seams.right);
+    }
+    const auto row = [&](UINT band) {
+        if (band == 0) return full.top;
+        if (band >= occupancy_bands) return full.bottom;
+        return pixel(viewport.TopLeftY + viewport.Height * band / occupancy_bands);
+    };
+    const float plane_width = viewport.Width;
+    struct Run {
+        LONG top, bottom;
+        float left, right;
+    };
+    std::array<Run, occupancy_bands> runs{};
+    std::size_t run_count = 0;
+    for (UINT band = 0; band < occupancy_bands;) {
+        UINT end = band + 1;
+        while (end < occupancy_bands && seams.left[end] == seams.left[band] && seams.right[end] == seams.right[band]) ++end;
+        runs[run_count++] = {row(band), row(end), seams.left[band], seams.right[band]};
+        band = end;
+    }
+    for (std::size_t r = 0; r < run_count; ++r) {
+        const auto& run = runs[r];
+        const std::array<float, 3> from{0.0f, run.left, run.right};
+        const std::array<float, 3> to{run.left, run.right, 1.0f};
+        for (std::size_t i = 0; i < strips.origin.size(); ++i) {
+            const D3D12_RECT area{pixel(strips.origin[i] + from[i] * plane_width), run.top, pixel(strips.origin[i] + to[i] * plane_width), run.bottom};
+            if (area.right <= area.left || area.bottom <= area.top) continue;
+            D3D12_VIEWPORT strip = viewport;
+            strip.TopLeftX = strips.origin[i];
+            list->RSSetViewports(1, &strip);
+            list->RSSetScissorRects(1, &area);
+            list->DrawInstanced(3, 1, 0, 0);
+        }
+    }
+    if (fill) {
+        if (predicated) list->SetPredication(probe.predicate, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        for (std::size_t r = 0; r < run_count; ++r) {
+            const auto& run = runs[r];
+            const D3D12_RECT rows{full.left, run.top, full.right, run.bottom};
+            if (run.left < run.right) {
+                fill_seam(list, viewport, pixel(strips.origin[0] + run.left * plane_width), pixel(strips.origin[1] + run.left * plane_width), rows, center);
+                fill_seam(list, viewport, pixel(strips.origin[1] + run.right * plane_width), pixel(strips.origin[2] + run.right * plane_width), rows, center);
+            } else {
+                fill_seam(list, viewport, pixel(strips.origin[0] + run.left * plane_width), pixel(strips.origin[2] + run.right * plane_width), rows, center);
+            }
+        }
+        if (predicated) list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &full);
+    static std::atomic_flag logged{};
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        std::fprintf(stderr, "cnf-ultrawide: HUD spread to %.0f px: strips at x=%.0f/%.0f/%.0f, seams %ld-%ld and %ld-%ld\n",
+            std::min(spread, full_width), strips.origin[0], strips.origin[1], strips.origin[2],
+            pixel(strips.right[0]), pixel(strips.left[1]), pixel(strips.right[1]), pixel(strips.left[2]));
+    }
+}
+
 Patch composite_viewport_patch(const MappedImage& image) {
-    auto before = current_bytes(image, host_layout.composite, 40);
+    if (host_layout.composite_draw_verified) {
+        auto before = current_bytes(image, host_layout.composite, composite_draw_size);
+        std::vector<Byte> after{
+            0x48, 0x89, 0xf9,                                      // mov rcx, rdi
+            0x48, 0x89, 0xea,                                      // mov rdx, rbp
+            0x4d, 0x89, 0xf0,                                      // mov r8, r14
+            0x41, 0x89, 0xf1,                                      // mov r9d, esi
+            0x4c, 0x89, 0x7c, 0x24, 0x20,                          // mov [rsp+0x20], r15 (the plane's descriptor table)
+            0x48, 0xb8,                                            // mov rax, composite_plane
+        };
+        append(after, reinterpret_cast<std::uintptr_t>(composite_plane));
+        after.insert(after.end(), {0xff, 0xd0});                // call rax
+        after.resize(before.size(), 0x90);
+        return {host_layout.composite, std::move(before), std::move(after)};
+    }
+    auto before = current_bytes(image, host_layout.composite, composite_viewport_size);
     std::vector<Byte> after;
     if (output.super_ultrawide() && host_layout.composite_arguments_verified) {
         // Use CNF's initialized target viewport and the same blend flag as its pipeline.
@@ -376,6 +1249,20 @@ float menu_mouse_x(float x) {
     return (x - 0.5f) * (static_cast<float>(output.width) / output.ui_width()) + 0.5f;
 }
 
+float hud_mouse_x(float x, float edge) {
+    // Invert the strips of the spread HUD. A point in a seam goes to the nearer strip's edge.
+    const float ui = static_cast<float>(output.ui_width());
+    const auto strips = hud_strips(0.0f, static_cast<float>(output.width), ui, static_cast<float>(hud_width), edge);
+    const float position = x * output.width;
+    if (position < (strips.right[0] + strips.left[1]) * 0.5f) {
+        return std::min((position - strips.origin[0]) / ui, edge);
+    }
+    if (position < (strips.right[1] + strips.left[2]) * 0.5f) {
+        return std::clamp((position - strips.origin[1]) / ui, edge, 1.0f - edge);
+    }
+    return std::max((position - strips.origin[2]) / ui, 1.0f - edge);
+}
+
 std::uint64_t normalize_menu_mouse_position(std::uint32_t packed, int client_width, int client_height, UINT message) {
     const auto mouse_x = static_cast<std::int16_t>(packed);
     const auto mouse_y = static_cast<std::int16_t>(packed >> 16);
@@ -390,7 +1277,11 @@ std::uint64_t normalize_menu_mouse_position(std::uint32_t packed, int client_wid
     }
     float x = static_cast<float>(mouse_x) / client_width;
     const float y = static_cast<float>(mouse_y) / client_height;
-    if (fullscreen_menu()) x = menu_mouse_x(x);
+    // Fullscreen menus are centered at 16:9; photo mode uses the HUD layout.
+    if (fullscreen_menu()) {
+        const float edge = hud_spread();
+        x = edge > 0.0f ? hud_mouse_x(x, edge) : menu_mouse_x(x);
+    }
     const float coordinates[]{y, x};
     std::uint64_t result;
     std::memcpy(&result, coordinates, sizeof(result));
@@ -568,19 +1459,30 @@ const Byte* menu_reason() {
     }
 }
 
-bool fullscreen_menu() {
+constexpr std::string_view fullscreen_states[]{
+    "frontend", "map", "pause_menu", "menu_pause", "user_pause", "sys_pause", "shop_menu", "modal",
+};
+
+// The fullscreen state CNF reports as its index in fullscreen_states, or none or other.
+constexpr int menu_none = -1;
+constexpr int menu_other = -2;
+
+int menu_state() {
     const auto state = menu_reason();
+    if (!state) return menu_none;
     const auto offset = reinterpret_cast<std::uintptr_t>(state) - reinterpret_cast<std::uintptr_t>(host);
-    if (offset > UINT32_MAX) return false;
-    constexpr std::string_view fullscreen_states[]{
-        "frontend", "map", "pause_menu", "menu_pause", "user_pause", "sys_pause", "shop_menu", "modal",
-    };
+    if (offset > UINT32_MAX) return menu_other;
     // Rust strings in the executable's read-only data are not NUL terminated.
-    for (const auto reason : fullscreen_states) {
+    for (int i = 0; i < static_cast<int>(std::size(fullscreen_states)); ++i) {
+        const auto reason = fullscreen_states[i];
         if (host_layout.read_only_data.contains(static_cast<std::uint32_t>(offset), reason.size()) &&
-            std::memcmp(state, reason.data(), reason.size()) == 0) return true;
+            std::memcmp(state, reason.data(), reason.size()) == 0) return i;
     }
-    return false;
+    return menu_other;
+}
+
+bool fullscreen_menu() {
+    return menu_state() >= 0;
 }
 
 bool photo_mode_active() {
@@ -647,12 +1549,30 @@ DWORD WINAPI window_worker(void*) {
     HWND right = nullptr;
     bool was_visible = false;
     bool was_photo_mode = false;
+    int previous_state = menu_none;
     RECT previous{};
     for (;;) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Publish the layout for the compositor. CNF reports gameplay as no menu state; the title
+        // and loading screens report another state, and their artwork stays centered.
+        const int state = menu_state();
+        const bool menu = state >= 0;
+        const bool photo_script = menu && photo_mode_active();
+        hud_layout.store(photo_script ? HudLayout::photo : state == menu_none ? HudLayout::gameplay : HudLayout::centered,
+            std::memory_order_relaxed);
+        if (state != previous_state) {
+            const auto name = [](int value) -> std::string_view {
+                return value >= 0 ? fullscreen_states[value] : value == menu_none ? "none" : "other";
+            };
+            const auto from = name(previous_state);
+            const auto to = name(state);
+            std::fprintf(stderr, "cnf-ultrawide: menu state %.*s -> %.*s\n",
+                static_cast<int>(from.size()), from.data(), static_cast<int>(to.size()), to.data());
+            previous_state = state;
         }
         const HWND active = GetForegroundWindow();
         DWORD pid = 0;
@@ -683,8 +1603,8 @@ DWORD WINAPI window_worker(void*) {
         bool photo_mode = false;
         if (left && right && active == game && IsWindowVisible(game) && !IsIconic(game) && GetClientRect(game, &area)) {
             const int center = MulDiv(area.right, static_cast<int>(output.ui_width()), static_cast<int>(output.width));
-            const bool fullscreen = area.right > center && fullscreen_menu();
-            photo_mode = fullscreen && photo_mode_active();
+            const bool fullscreen = area.right > center && menu;
+            photo_mode = fullscreen && photo_script;
             if (fullscreen && !photo_mode) {
                 POINT origin{};
                 ClientToScreen(game, &origin);
@@ -759,6 +1679,7 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
         return module;
     }
 
+    read_settings();
     const auto code = allocate_game_code(image);
     if (!code) {
         std::fputs("cnf-ultrawide: could not allocate nearby code; starting with original display and input settings\n", stderr);
@@ -782,6 +1703,8 @@ HMODULE WINAPI map_image(LPCWSTR path, HANDLE file, DWORD flags) {
     }
     title_image = image.base;
     std::fprintf(stderr, "cnf-ultrawide: native %s applied to the mapped game\n", resolution);
+    std::fprintf(stderr, "cnf-ultrawide: settings: fov_scale %.2f, HUD %u px wide (%.3f:1), hud_edge %.2f\n",
+        settings.fov_scale, hud_width, static_cast<double>(hud_width) / output.height, settings.hud_edge);
     if (game_layout.ui_safe_area_branch) {
         std::fputs("cnf-ultrawide: the 32:9 UI uses the compositor for horizontal fitting\n", stderr);
     }

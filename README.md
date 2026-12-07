@@ -1,4 +1,11 @@
-Simply download the ZIP via the green "Code" button -> "Download ZIP" and unpack these files into your main CNF directory.
+THIS IS SIMPLY A FORK OF THE ORIGINAL CNF-ULTRAWIDE MOD, I JUST FIXED IT FOR LARP-AMD
+
+ALL OF THIS WORK IS NOT MY OWN, CREDIT TO https://github.com/Max200012/cnf-ultrawide
+
+Original description is below, if needed you can contact myself or Max, I changed the options within play.ps1 to recognize the values within larp-amd
+-----------------
+
+Simply download the ZIP via the green "Code" button -> "Download ZIP" and unpack these files into your main larp-amd directory.
 
 Supports every 21:9 and 32:9 resolution
 

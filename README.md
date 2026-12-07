@@ -4,16 +4,14 @@ ALL OF THIS WORK IS NOT MY OWN, CREDIT TO https://github.com/Max200012/cnf-ultra
 
 Original description is below, if needed you can contact myself or Max, I changed the options within play.ps1 to recognize the values within larp-amd
 -----------------
-FOR LARP-AMD
---
+# FOR LARP-AMD
 open "larp-amd-fix-4.5.1\mods\ultrawide\settings.ini" and change aspect ratio to your desired ratio, should launch with the desired resolution. Default right now is set to 21:9
+
 -----------------
-
 Simply download the ZIP via the green "Code" button -> "Download ZIP" and unpack these files into your main larp-amd directory.
-
 Supports every 21:9 and 32:9 resolution
 
-# CNF ultrawide
+# CNF ultrawide 
 
 Run `ultrawide-series-x.cmd` or `ultrawide-series-s.cmd` from the CNF folder to select the corresponding console profile. Both launchers read the game folder, FPS cap, memory budget, and add-ons from `options.ini`. Use `-Intro` to play the intro video or `-Check` to verify that the required files are present without launching the game.
 

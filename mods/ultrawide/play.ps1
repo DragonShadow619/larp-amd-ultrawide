@@ -1,0 +1,65 @@
+param(
+    [switch]$Intro,
+    [switch]$Check,
+    [switch]$SeriesS,
+    [ValidateSet('', '21:9', '32:9')][string]$AspectRatio = '',
+    # larp-amd keeps no resolution in options.ini. 'default' = 2560x1440 base (3440x1440 / 5120x1440).
+    # Other values the mod takes: 1920x1080, 3840x2160, 1664x936, 1280x720.
+    [string]$Resolution = 'default'
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$bin = Join-Path $root 'bin'
+
+# mods\ultrawide\settings.ini: `key = value` lines, `;` or `#` starts a comment. The values go to the
+# DLL as written; it checks them and logs a value it does not take to logs\play.log.
+$settingsFile = Join-Path $PSScriptRoot 'settings.ini'
+$settings = [ordered]@{ aspect_ratio = '21:9'; fov_scale = '1.0'; hud_aspect = '16:9'; hud_edge = '0.25'; hud_gap_fill = 'auto'; hud_seams = 'auto' }
+if (Test-Path -LiteralPath $settingsFile) {
+    foreach ($line in Get-Content -LiteralPath $settingsFile -Encoding UTF8) {
+        $t = ($line -replace '[;#].*$', '').Trim()
+        if (-not $t) { continue }
+        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim() }
+        $k = $k.ToLowerInvariant()
+        if ($null -eq $v -or -not $settings.Contains($k)) { throw "${settingsFile}: not a setting: $line" }
+        if ($v) { $settings[$k] = $v }
+    }
+}
+if ($AspectRatio) { $settings['aspect_ratio'] = $AspectRatio }
+if ($settings['aspect_ratio'] -notin '21:9', '32:9') {
+    throw "${settingsFile}: aspect_ratio is 21:9 or 32:9, not $($settings['aspect_ratio'])"
+}
+
+# larp-amd's own launcher reads the game folder from its configuration, so it is not checked here.
+$required = @(
+    (Join-Path $bin 'larp.exe')
+    (Join-Path $bin 'dxgi.dll')
+    (Join-Path $bin 'launch.ps1')
+)
+foreach ($file in $required) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required file is missing: $file" }
+}
+
+$profileName = if ($SeriesS) { 'Series S' } else { 'Series X' }
+Write-Host "Ultrawide for larp-amd ($profileName, $($settings['aspect_ratio'])), base resolution: $Resolution."
+Write-Host "Settings: fov_scale = $($settings['fov_scale']), hud_aspect = $($settings['hud_aspect']), hud_edge = $($settings['hud_edge']), hud_gap_fill = $($settings['hud_gap_fill']), hud_seams = $($settings['hud_seams'])."
+if ($Check) {
+    Write-Host 'Required files found. Code signatures and settings values are checked when the game image loads.'
+    return
+}
+
+$env:CNF_ULTRAWIDE = '1'
+$env:CNF_ULTRAWIDE_BASE_RESOLUTION = $Resolution
+$env:CNF_ULTRAWIDE_ASPECT_RATIO = $settings['aspect_ratio']
+$env:CNF_ULTRAWIDE_FOV_SCALE = $settings['fov_scale']
+$env:CNF_ULTRAWIDE_HUD_ASPECT = $settings['hud_aspect']
+$env:CNF_ULTRAWIDE_HUD_EDGE = $settings['hud_edge']
+$env:CNF_ULTRAWIDE_HUD_GAP_FILL = $settings['hud_gap_fill'].ToLowerInvariant()
+$env:CNF_ULTRAWIDE_HUD_SEAMS = $settings['hud_seams'].ToLowerInvariant()
+
+# larp-amd's launch.ps1 takes -SeriesS (see its series-s.cmd); -Intro is only passed if asked for.
+$launchArgs = @()
+if ($SeriesS) { $launchArgs += '-SeriesS' }
+if ($Intro) { $launchArgs += '-Intro' }
+& (Join-Path $bin 'launch.ps1') @launchArgs
+exit $LASTEXITCODE
